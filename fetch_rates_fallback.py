@@ -24,10 +24,11 @@ fetch_rates_fallback.py — 利率数据取数兜底脚本（iFind MCP 不可用
        ⚠️ 只支持单日查询（区间按日循环）；日报 22:00-22:30 发布，故盘中只能取到 T-1。
      →【源② 降级】Wind EDB 指标代码 M1006337，走本地 Wind CLI（非 MCP）：
          cd ~/.agents/skills/wind-mcp-skill
-         node scripts/cli.mjs call economic_data query_economic_indicator_data \
-           '{"question":"M1006337","beginDate":"2026-08-27","endDate":"2026-09-09"}'
-       ⚠️ 2026-11-01 起 Wind 账户积分余额不足，此源实质失效；
-          脚本会嗅探 "积分余额不足" 并直接放弃（不再当抖动重试 3 次）。
+         node scripts/cli.mjs call economic_get_indicator_series \
+           '{"metricCodes":["M1006337"],"startDate":"2026-12-24","endDate":"2026-12-28"}'
+       ⚠️ 2026-11-01 起 Wind 积分耗尽；2026-12-28 实测 CLI 4.0.0 已可正常取数
+          （旧语法 economic_data query_economic_indicator_data 报 LEGACY_USAGE，已迁移）。
+          脚本仍保留 "积分余额不足" 嗅探，命中即直接放弃（不当抖动重试 3 次）。
      已排除的源（勿重踩）：
         - akshare.repo_rate_hist / repo_rate_query → 是 FDR007【定盘】利率，不是 DR007【加权平均】，禁用
         - R007 (M004039736) → 全市场含非银，与 DR007 不同指标，禁用
@@ -179,8 +180,8 @@ def fetch_dr007_chinamoney(start: str, end: str):
 
 
 # ---------------------------------------------------------------------------
-# DR007 源②（降级）：Wind EDB M1006337，走本地 CLI
-# ⚠️ 2026-11-01 起 Wind 账户积分余额不足，此源实质失效，仅在源①无数据时尝试。
+# DR007 源②（降级）：Wind EDB M1006337，走本地 CLI（4.0.0 两步式语法）
+# ⚠️ 仅在源①中国货币网无数据时尝试；2026-12-28 源①遇 403 时此源成功接管。
 # ---------------------------------------------------------------------------
 WIND_SKILL_DIR = os.path.expanduser("~/.agents/skills/wind-mcp-skill")
 WIND_DR007_CODE = "M1006337"  # Wind EDB「DR007」，来源中国货币网，日频
@@ -221,15 +222,16 @@ def _fetch_dr007_wind(start: str, end: str):
         return []
 
     b, e = f"{start[:4]}-{start[4:6]}-{start[6:]}", f"{end[:4]}-{end[4:6]}-{end[6:]}"
+    # Wind CLI 4.0.0 起改为两步式（先 search 再 call <toolName>），旧语法报 LEGACY_USAGE。
     payload = json.dumps(
-        {"question": WIND_DR007_CODE, "beginDate": b, "endDate": e}, ensure_ascii=False
+        {"metricCodes": [WIND_DR007_CODE], "startDate": b, "endDate": e},
+        ensure_ascii=False,
     )
     res = None
     for attempt in range(1, WIND_CLI_RETRIES + 1):
         try:
             r = subprocess.run(
-                [node, "scripts/cli.mjs", "call", "economic_data",
-                 "query_economic_indicator_data", payload],
+                [node, "scripts/cli.mjs", "call", "economic_get_indicator_series", payload],
                 cwd=WIND_SKILL_DIR, capture_output=True, text=True, timeout=120,
                 encoding="utf-8",
             )
@@ -243,11 +245,15 @@ def _fetch_dr007_wind(start: str, end: str):
             res = r
             break
         out = (r.stdout or "") + (r.stderr or "")
-        # ⚠️ 积分耗尽与网络抖动的日志表现完全一致（都是退出码 1 + 空 stderr），
-        #    必须先从 stdout 里嗅探真实原因，避免把"没钱了"当抖动重试 3 次。
+        # ⚠️ 积分耗尽与网络抖动的日志表现可能完全一致，
+        #    必须先从输出里嗅探真实原因，避免把"没钱了"当抖动重试 3 次。
         if ("积分余额不足" in out) or ("backend_error" in out and "credits" in out.lower()):
             print("[dr007][ERR] Wind 账户积分余额不足（不是网络抖动），源②失效。"
                   "充值入口 https://market.windalice.com/#/user/credits", file=sys.stderr)
+            return []
+        if "LEGACY_USAGE" in out:
+            print("[dr007][ERR] Wind CLI 语法已变更（LEGACY_USAGE），源②需迁移到 4.0.0 语法",
+                  file=sys.stderr)
             return []
         print(f"[dr007][WARN] 第 {attempt}/{WIND_CLI_RETRIES} 次 Wind CLI 失败 "
               f"(退出码 {r.returncode}): {(r.stderr or '').strip()[:200]}",
@@ -260,15 +266,19 @@ def _fetch_dr007_wind(start: str, end: str):
         return []
 
     try:
-        wrapper = json.loads(res.stdout)
-        inner = json.loads(wrapper["content"][0]["text"])
+        inner = json.loads(res.stdout)
         m = inner["metrics"][0]
-        name, dates, values = m["meta"]["name"], m["date"], m["value"]
+        meta, dates, values = m["meta"], m["date"], m["value"]
     except Exception as ex:
         print(f"[dr007][ERR] Wind CLI 返回解析失败: {ex}; "
               f"原始输出前 300 字: {res.stdout[:300]}", file=sys.stderr)
         return []
 
+    if str(meta.get("code", "")).strip().upper() != WIND_DR007_CODE:
+        print(f"[dr007][ERR] 指标代码校验失败，取到 {meta.get('code')!r}，期望 {WIND_DR007_CODE}",
+              file=sys.stderr)
+        return []
+    name = meta.get("name", "")
     if name.strip().upper() != "DR007":
         print(f"[dr007][ERR] 指标名校验失败，取到 {name!r}，期望 DR007", file=sys.stderr)
         return []
